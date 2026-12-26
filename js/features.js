@@ -4,6 +4,7 @@ import { drawObject, fit, SHAPES, loadFonts } from './draw.js';
 import { pdfjs, PDFLib, buildPdf, renderFull, renderBase, rotatePage, blankPage, cropOf, canvasBytes, safeScale, addAsset, imageToAsset, openDoc } from './pdfio.js';
 import * as A from './app.js';
 import { GLOSSARY } from './glossary.js';
+import { showWord } from './preview.js';
 import { buildEditableDocx, pageItems, buildRows, releaseOcr } from './word.js';
 
 const need = () => page() || (toast('افتح ملفًا أو أنشئ صفحة أولًا'), null);
@@ -352,23 +353,24 @@ export async function toWord() {
   const r = await dialog({ title: 'تحويل إلى Word', ok: 'تحويل',
     html: '<p class="note">النص القابل للتحرير يستخرج نص الملف، ويتعرّف ضوئيًا على الصفحات المصوّرة. راجع الناتج دائمًا، خاصةً الأرقام والمعادلات.</p>',
     fields: [
-      { id: 'm', label: 'الطريقة', type: 'select', value: 'auto', options: [['auto', 'نص قابل للتحرير (تلقائي)'], ['ocr', 'نص قابل للتحرير بالتعرّف الضوئي لكل الصفحات'], ['img', 'صور الصفحات (مطابق للشكل)']] },
+      { id: 'm', label: 'الطريقة', type: 'select', value: 'auto', options: [['auto', 'نص قابل للتحرير (الافتراضي)'], ['img', 'صور الصفحات (مطابق للشكل)'], ['ocr', 'نص قابل للتحرير بالتعرّف الضوئي لكل الصفحات']] },
       { id: 'l', label: 'لغة التعرّف الضوئي', type: 'select', value: 'ara+eng', options: [['ara+eng', 'العربية والإنجليزية'], ['ara', 'العربية فقط'], ['eng', 'الإنجليزية فقط']] },
       { id: 'd', label: 'الأرقام', type: 'select', value: 'keep', options: [['keep', 'كما هي في الملف'], ['hindi', 'هندية ٠١٢٣'], ['latin', 'غربية 0123']] },
     ] });
   if (!r) return;
   await busy('جارٍ التحويل…');
   try {
-    if (r.m === 'img') download(await imageDocx(), `${safeName()} - صور.docx`);
+    if (r.m === 'img') { const blob = await imageDocx(); busy(); await showWord(blob, `${safeName()} - صور.docx`); }
     else {
-      const { blob, report } = await buildEditableDocx(S.pages, { mode: r.m, lang: r.l, digits: r.d }, label => ($('#busy span').textContent = label));
-      download(blob, `${safeName()}.docx`);
+      const bar = document.createElement('progress'); bar.max = 1;
+      const { blob, report } = await buildEditableDocx(S.pages, { mode: r.m, lang: r.l, digits: r.d }, (label, v) => { $('#busy span').textContent = label; bar.value = v || 0; $('#busy span').append(bar); });
       const note = [];
       if (report.ocr) note.push(`صفحات بالتعرّف الضوئي: ${ar(report.ocr)}`);
       if (report.broken) note.push('نص الملف مخزّن خطأً فاستُعمل التعرّف الضوئي');
       if (report.low.length) note.push(`دقة ضعيفة في الصفحات: ${ar(report.low.join('، '))}`);
       if (report.empty) note.push(`صفحات دون نص: ${ar(report.empty)}`);
-      toast(note.length ? note.join(' · ') : 'تمّ التحويل', 6000);
+      if (report.lost) note.push(`حركات لم تُقرأ من الملف: ${ar(report.lost)}`);
+      busy(); await showWord(blob, `${safeName()}.docx`, note, report.ocr > 0);
     }
   } catch (e) { console.error(e); toast('تعذّر التحويل. إن كان أول استعمال للتعرّف الضوئي فتأكّد من اتصالك بالإنترنت.', 6000); }
   finally { await releaseOcr(); busy(); }

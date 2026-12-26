@@ -2,6 +2,7 @@
 import { S, ar, en, busy, toast } from './core.js';
 import { drawObject } from './draw.js';
 import { findDigits } from './digits.js';
+import { readPage, linesFrom, looksBroken, findGrids, rasterLines } from './layout.js';
 import { pdfjs, renderFull, renderBase, cropOf, canvasBytes, safeScale, ensureFonts } from './pdfio.js';
 
 const AR = /[\u0621-\u064A\u066E-\u06D3\uFB50-\uFDFF\uFE70-\uFEFC]/;
@@ -247,11 +248,66 @@ function mergeDigits(lines, found) {
   return out.filter(l => l.words.length);
 }
 
-async function ocrRows(p, lang, label) {
+const cellAt = (grids, x, y) => {
+  for (const g of grids) { const c = g.cells.find(c => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h); if (c) return c; }
+  return null;
+};
+
+/* استرجاع ما فات المحرك: يُعاد قراءة السطر الضعيف وحده، وكل سطر فيه حبر ولم يُقرأ (كالعناوين الكبيرة) */
+async function recover(cv, lines, lang, skip) {
+  const w = await getWorker(lang.includes('ara') ? 'ara' : 'eng');
+  await w.setParameters({ tessedit_pageseg_mode: '7' });
+  const read = async b => {
+    const left = Math.max(0, b.x0 - 12), top = Math.max(0, b.y0 - 10);
+    const { data } = await w.recognize(cv, { rectangle: { left, top, width: Math.min(cv.width - left, b.x1 - b.x0 + 24), height: Math.min(cv.height - top, b.y1 - b.y0 + 20) } }, { blocks: true, text: false });
+    return (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines.flatMap(l => l.words))).map(w => ({ text: w.text, confidence: w.confidence, bbox: w.bbox }));
+  };
+  const score = ws => ws.length ? ws.reduce((a, w) => a + w.confidence * w.text.length, 0) / ws.reduce((a, w) => a + w.text.length, 0) : 0;
+  for (const l of lines) {
+    if (l.words.some(w => w.digit) || score(l.words) >= 60) continue;
+    const again = await read(l.bbox);
+    if (score(again) > score(l.words) + 10) l.words = again;
+  }
+  // صفوف الحبر خارج الأسطر المقروءة والجداول والأشكال
+  const W = cv.width, H = cv.height, d = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+  const taken = [...lines.map(l => l.bbox), ...skip];
+  const ink = new Array(H);
+  for (let y = 0; y < H; y++) {
+    const xs = taken.filter(b => y >= b.y0 - 4 && y <= b.y1 + 4);
+    let n = 0, a = W, z = 0;
+    for (let x = 0; x < W; x += 2) {
+      const i = (y * W + x) * 4;
+      if (d[i] * 3 + d[i + 1] * 6 + d[i + 2] > 1500 || xs.some(b => x >= b.x0 - 8 && x <= b.x1 + 8)) continue;
+      n++; a = Math.min(a, x); z = Math.max(z, x);
+    }
+    ink[y] = n > 2 ? { a, z } : null;
+  }
+  const unit = median(lines.map(l => l.bbox.y1 - l.bbox.y0)) || 50;
+  let tried = 0;
+  for (let y = 0; y < H && tried < 12; y++) {
+    if (!ink[y]) continue;
+    let end = y, a = ink[y].a, z = ink[y].z, gap = 0;
+    for (let j = y + 1; j < H && gap < unit * 0.2; j++) { if (ink[j]) { end = j; gap = 0; a = Math.min(a, ink[j].a); z = Math.max(z, ink[j].z); } else gap++; }
+    const bbox = { x0: a, y0: y, x1: z, y1: end };
+    y = end;
+    if (end - bbox.y0 < unit * 0.55 || end - bbox.y0 > unit * 3 || z - a < unit * 1.5) continue;
+    tried++;
+    const words = await read(bbox);
+    if (score(words) > 55) lines.push({ bbox, words });
+  }
+  return lines;
+}
+
+async function ocrRows(p, lang, label, progress) {
   // صورة الصفحة بعد المسح وإزالة العلامة، دون العناصر المضافة حتى لا تتكرر
   const view = { ...p, objects: p.objects.filter(o => o.type === 'erase' || o.erase) };
   const cv = await renderFull(view, 300 / 72, { covers: false }), box = cropOf(p), k = cv.width / box.w;
-  onProgress = v => ($('#busy span').textContent = `${label}: التعرّف على النص ${ar(Math.round(v * 100))}٪`);
+  onProgress = v => progress(`${label}: التعرّف على النص ${ar(Math.round(v * 100))}٪`, v);
+  // خطوط الجداول تُكتشف قبل أن يمحوها قارئ الأرقام
+  const rl = rasterLines(cv);
+  const toPt = (list, o, along) => list.map(l => ({ p: o + l.p / k, a: along + l.a / k, b: along + l.b / k }));
+  const grids = findGrids(toPt(rl.hs, box.y, box.x), toPt(rl.vs, box.x, box.y), 4);
+  const orig = document.createElement('canvas'); orig.width = cv.width; orig.height = cv.height; orig.getContext('2d').drawImage(cv, 0, 0);
   // قراءة الأرقام الهندية مستقلةً (وتُمحى خطوط الجداول من اللوحة أيضًا)
   const { digits: found, figures } = lang.includes('ara') ? await findDigits(cv) : { digits: [], figures: [] };
   const w = await getWorker(lang);
@@ -259,72 +315,116 @@ async function ocrRows(p, lang, label) {
   const { data } = await w.recognize(cv, {}, { blocks: true, text: false });
   let lines = mergeDigits((data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines)), found);
   if (lang === 'ara+eng') { onProgress = null; lines = await reread(cv, lines); }
+  onProgress = null;
+  progress(`${label}: مراجعة الأسطر الضعيفة`, 0.95);
+  const boxOf = g => ({ x0: (g.x - box.x) * k - 8, y0: (g.y - box.y) * k - 8, x1: (g.x + g.w - box.x) * k + 8, y1: (g.y + g.h - box.y) * k + 8 });
+  lines = await recover(orig, lines, lang, [...grids.map(boxOf), ...figures]);
   const rows = [], confs = [];
   const at = b => ({ x: box.x + b.x0 / k, y: box.y + b.y0 / k, w: (b.x1 - b.x0) / k, h: (b.y1 - b.y0) / k });
-  for (const line of lines) {
-    const words = line.words.filter(w => w.text.trim() && w.confidence > 25);
-    if (!words.length) continue;
+  // خانات العدد الواحد المتجاورة تُقرأ أحيانًا قطعًا: تُضمّ من اليسار إلى اليمين
+  const joinDigits = words => {
+    const num = w => /^[٠-٩]+$/.test(w.text);
+    for (let i = 0; i < words.length; i++) for (let j = 0; j < words.length; j++) {
+      const a = words[i], b = words[j], h = Math.max(a.bbox.y1 - a.bbox.y0, b.bbox.y1 - b.bbox.y0, 20), g = b.bbox.x0 - a.bbox.x1;
+      if (i === j || !num(a) || !num(b) || b.bbox.x0 <= a.bbox.x0 || g > h * 0.45 || g < -h * 0.3) continue;
+      words[i] = { ...a, text: a.text + b.text, bbox: { x0: a.bbox.x0, y0: Math.min(a.bbox.y0, b.bbox.y0), x1: b.bbox.x1, y1: Math.max(a.bbox.y1, b.bbox.y1) } };
+      words.splice(j, 1); i = -1; break;
+    }
+    return words;
+  };
+  const rowOf = (words, size) => {
+    words = joinDigits([...words]);
     const rtl = words.some(w => AR.test(w.text));
-    const size = Math.max(7, Math.min(48, (line.bbox.y1 - line.bbox.y0) / k * (rtl ? 0.9 : 1)));
     const vis = words.map(w => ({ ...at(w.bbox), str: w.text })).sort((a, b) => a.x - b.x), groups = [[vis[0]]];
     for (const it of vis.slice(1)) { const g = groups.at(-1); it.x - Math.max(...g.map(i => i.x + i.w)) > size * 2.2 ? groups.push([it]) : g.push(it); }
     // ترتيب الكلمات من المحرك منطقي، فنحافظ عليه داخل الخلية
+
     const order = words.map(w => at(w.bbox));
     const cells = groups.map(g => {
       const idx = g.map(it => order.findIndex(o => o.x === it.x && o.y === it.y)).sort((a, b) => a - b);
-      return { ...union(g), text: idx.map(i => words[i].text).join(' ') };
+      return { ...union(g), text: idx.map(i => words[i].text).join(' ').replace(/(^|\s)([٠-٩]+)[-−](?=\s|$)/g, '$1-$2') };
     });
     if (rtl) cells.reverse();
-    confs.push(...words.map(w => w.confidence));
     const r = union(vis);
-    rows.push({ ...r, base: r.y + r.h, size: Math.round(size), rtl, cells });
+    return { ...r, base: r.y + r.h, size: Math.round(size), rtl, cells };
+  };
+  for (const line of lines) {
+    let words = line.words.filter(w => w.text.trim() && (w.confidence > 25 || w.digit));
+    if (!words.length) continue;
+    const size = Math.max(7, Math.min(48, (line.bbox.y1 - line.bbox.y0) / k * (words.some(w => AR.test(w.text)) ? 0.9 : 1)));
+    confs.push(...words.map(w => w.confidence));
+    // كلمات الجدول تذهب إلى خلاياها، والباقي سطر عادي
+    const parts = new Map();
+    for (const w of words) {
+      const b = at(w.bbox), cell = cellAt(grids, b.x + b.w / 2, b.y + b.h / 2);
+      // بقايا خطوط الجدول التي يقرؤها المحرك رموزًا
+      if (cell && !/[\p{L}\p{N}]/u.test(w.text)) continue;
+      if (!parts.has(cell)) parts.set(cell, []);
+      parts.get(cell).push(w);
+    }
+    for (const [cell, ws] of parts) {
+      const row = rowOf(ws, size);
+      cell ? (cell.lines ||= []).push(row) : rows.push(row);
+    }
   }
   // توحيد حجم خط المتن، وإبقاء العناوين الأكبر بوضوح
   const body = median(rows.map(r => r.size));
   rows.forEach(r => { if (r.size < body * 1.3) r.size = body; });
+  const tsize = median(grids.flatMap(g => g.cells.flatMap(c => (c.lines || []).map(r => r.size))));
+  for (const g of grids) for (const c of g.cells) for (const r of c.lines || []) { r.size = Math.min(tsize, body || tsize); r.base = r.y + r.h; }
   // لون العناوين الملوّنة (الرمادي والأسود يبقيان أسود)
   const ink = cv.getContext('2d', { willReadFrequently: true });
-  for (const r of rows) for (const c of r.cells) {
+  for (const r of [...rows, ...grids.flatMap(g => g.cells.flatMap(c => c.lines || []))]) for (const c of r.cells) {
     const hex = inkColor(ink, k, { x: c.x - box.x, y: c.y - box.y, w: c.w, h: c.h });
     const v = hex ? [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16)) : [0, 0, 0];
     if (Math.max(...v) - Math.min(...v) > 80) c.color = hex;
   }
   const images = [];
   for (const f of figures) images.push({ type: 'image', ...at(f), bytes: await canvasBytes(f.canvas) });
-  return { images, rows: rows.sort((a, b) => a.y - b.y), canvas: cv, k, box, confidence: confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 0 };
+  return { images, tables: grids.filter(g => g.cells.some(c => c.lines)), rows: rows.sort((a, b) => a.y - b.y), canvas: cv, k, box, confidence: confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 0 };
 }
 const $ = s => document.querySelector(s);
 
 /* تحليل الصفحة إلى كتل: فقرات وجداول وصور */
-async function analyze(p, opt, label) {
+async function analyze(p, opt, label, progress) {
   const box = cropOf(p);
-  let images = [], info = null, items = [];
+  let images = [], info = null, page = null, plain = { rows: [], lost: 0 };
   if (p.doc) {
     info = await imageBoxes(p);
-    items = (await pageItems(p)).filter(i => !isHidden(p, i));
+    const pg = await S.docs.get(p.doc).pdf.getPage(p.idx + 1), vp = pg.getViewport({ scale: 1, rotation: (pg.rotate + p.rot) % 360 });
+    page = await readPage(pg, vp);
+    page.glyphs = page.glyphs.filter(g => !isHidden(p, { x: g.x, y: g.base - g.size * 0.8, w: g.w, h: g.size }));
+    plain = linesFrom(page.glyphs);
   }
-  const chars = items.reduce((n, i) => n + i.str.replace(/\s/g, '').length, 0);
-  const junk = items.reduce((n, i) => n + i.junk, 0);
+  const text = plain.rows.flatMap(r => r.cells.map(c => c.text)).join(' ');
+  const chars = text.replace(/\s/g, '').length;
   const covered = (info?.boxes || []).some(b => b.w * b.h > p.w * p.h * 0.6);
-  // «األ» أو حروف بلا نقاط: دليل على أن الملف خزّن نصه مشوّهًا
-  const broken = /ا[أإآ]ل|[\u066E\u066F\u06A1]|(^|\s)[\u064B-\u0655]/.test(items.map(i => i.str).join(' ').replace(/ +/g, ' '));
-  const scanned = p.doc && (broken || chars < 10 || junk > chars * 0.2 || (covered && chars < 60));
-  let rows, cv, k, ocr = false, confidence = null;
+  const broken = looksBroken(text);
+  const scanned = p.doc && (broken || chars < 10 || (covered && chars < 60));
+  let rows = [], tables = [], cv, k, ocr = false, confidence = null, lost = 0;
   if (p.doc && (opt.mode === 'ocr' || scanned)) {
-    const r = await ocrRows(p, opt.lang, label);
-    ({ rows, confidence } = r); ocr = true;
+    const r = await ocrRows(p, opt.lang, label, progress);
+    ({ rows, tables, confidence } = r); ocr = true;
     images.push(...r.images);
-  } else {
+  } else if (p.doc) {
     await ensureFonts([p]);
     const s = safeScale(p.w, p.h, 2, 6e6); const base = await renderBase(p, s), ctx = base.getContext('2d', { willReadFrequently: true });
     k = base.width / p.w; cv = base;
-    items = items.filter(i => { if (!i.str.trim()) return true; i.color = inkColor(ctx, k, i); return i.color !== null; });
-    rows = buildRows(items);
-    for (const r of rows) for (const c of r.cells) {
-      const src = (c.map || []).find(i => i.str.trim());
-      c.color = src?.color; c.bold = /bold|black|heavy|semibold/i.test(info?.fontName(src?.font) || '');
+    const grids = findGrids(page.hs, page.vs), parts = new Map([[null, []]]);
+    for (const g of page.glyphs) {
+      const cell = cellAt(grids, g.x + g.w / 2, g.base - g.size * 0.25);
+      if (!parts.has(cell)) parts.set(cell, []);
+      parts.get(cell).push(g);
     }
-    if (info) for (const b of info.boxes) {
+    const paint = list => list.filter(r => r.cells.some(c => {
+      const hex = inkColor(ctx, k, c); if (hex === null) return false; c.color = hex; return true;
+    }));
+    for (const [cell, gs] of parts) {
+      const r = linesFrom(gs); lost += r.lost;
+      cell ? (cell.lines = paint(r.rows)) : (rows = paint(r.rows));
+    }
+    tables = grids.filter(g => g.cells.some(c => c.lines?.length));
+    for (const b of info.boxes) {
       if (b.w < 16 || b.h < 16 || b.w * b.h > p.w * p.h * 0.85 || isHidden(p, b)) continue;
       images.push({ type: 'image', ...b, bytes: await crop(cv, k, b) });
     }
@@ -348,9 +448,10 @@ async function analyze(p, opt, label) {
       images.push({ type: 'image', x: o.x - w / 2, y: o.y - h / 2, w, h, bytes: await canvasBytes(cvs) });
     }
   }
-  const all = [...(rows || []), ...added].sort((a, b) => a.y - b.y);
-  const left = all.length ? Math.max(box.x, Math.min(...all.map(r => r.x))) : box.x + 36, right = all.length ? Math.min(box.x + box.w, Math.max(...all.map(r => r.x + r.w))) : box.x + box.w - 36;
-  return { box, rows: all, images, ocr, broken, confidence, left, right, empty: !all.length && !images.length };
+  const all = [...rows, ...added].sort((a, b) => a.y - b.y);
+  const spans = [...all, ...tables];
+  const left = spans.length ? Math.max(box.x, Math.min(...spans.map(r => r.x))) : box.x + 36, right = spans.length ? Math.min(box.x + box.w, Math.max(...spans.map(r => r.x + r.w))) : box.x + box.w - 36;
+  return { box, rows: all, tables, images, ocr, broken, lost, confidence, left, right, empty: !spans.length && !images.length };
 }
 
 // صفوف متتالية متعددة الخلايا ومتحاذية الأعمدة تصير جدولًا
@@ -394,23 +495,76 @@ function runs(text, { size, color, bold, rtl }, digits) {
     return `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>${bold ? '<w:b/><w:bCs/>' : ''}${color && color !== '000000' ? `<w:color w:val="${color}"/>` : ''}<w:sz w:val="${hp}"/><w:szCs w:val="${hp}"/>${isRtl ? '<w:rtl/>' : ''}</w:rPr><w:t xml:space="preserve">${esc(t)}</w:t></w:r>`;
   }).join('');
 }
-const paraXml = (content, { rtl, align, before = 0, indent = 0 }) => `<w:p><w:pPr>${rtl ? '<w:bidi/>' : ''}<w:spacing w:before="${tw(before)}" w:after="0"/>${indent > 6 ? `<w:ind w:start="${tw(indent)}"/>` : ''}${align === 'center' ? '<w:jc w:val="center"/>' : align === 'end' ? '<w:jc w:val="end"/>' : align === 'both' ? '<w:jc w:val="both"/>' : ''}</w:pPr>${content}</w:p>`;
+const paraXml = (content, { rtl, align, before = 0, indent = 0, level = 0 }) => `<w:p><w:pPr>${level ? `<w:pStyle w:val="Heading${level}"/>` : ''}${rtl ? '<w:bidi/>' : ''}<w:spacing w:before="${tw(before)}" w:after="0"/>${indent > 6 ? `<w:ind w:start="${tw(indent)}"/>` : ''}${align === 'center' ? '<w:jc w:val="center"/>' : align === 'end' ? '<w:jc w:val="end"/>' : align === 'both' ? '<w:jc w:val="both"/>' : ''}</w:pPr>${content}</w:p>`;
 
-function tableXml(t, digits) {
-  const rtl = t.rows.some(r => r.rtl);
-  const cols = rtl ? [...t.cols].reverse() : t.cols;
-  const edges = t.cols.map((c, i) => i ? (t.cols[i - 1].r + c.x) / 2 : c.x - 4).concat(t.cols.at(-1).r + 4);
-  const widths = t.cols.map((_, i) => tw(edges[i + 1] - edges[i])); if (rtl) widths.reverse();
+// أسطر الفقرة الملتفّة تُضمّ: السطر يلتفّ إن لم يكن في بقيته متسع لأول كلمة من التالي
+const LIST = /^\s*([•\-–*▪]\s|[0-9٠-٩]+\s*[.)\-]|\(?[أ-ي]\s*[)\-])/;
+function paragraphs(rows, left, right, digits, pad = 0) {
+  const out = [], width = right - left;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i], runsOf = (l, c, d = digits) => runs(c.text, { size: r.size, color: c.color, bold: c.bold, rtl: l.rtl }, d);
+    let content = r.cells.map((c, n) => (n ? '<w:r><w:tab/></w:r>' : '') + runsOf(r, c)).join(''), last = r, wrapped = false, prevPitch = 0;
+    while (r.cells.length === 1 && !r.added) {
+      const n = rows[i + 1];
+      if (!n || n.added || n.cells.length !== 1 || n.rtl !== r.rtl || Math.abs(n.size - r.size) > 1 || n.base - last.base > r.size * 2.3 || !!n.cells[0].bold !== !!r.cells[0].bold || LIST.test(n.cells[0].text)) break;
+      const t = n.cells[0].text, word = t.split(' ')[0].length / t.length * n.w;
+      const free = (last.rtl ? last.x - left : right - (last.x + last.w)) - pad;
+      const pitch = n.base - last.base;
+      // تباعد أكبر من تباعد أسطر الفقرة، أو سطر منتهٍ بنقطة يليه فراغ: فقرة جديدة
+      if (prevPitch && pitch > prevPitch * 1.15 && /[.؟?!]$/.test(last.cells[0].text)) break;
+      prevPitch = pitch;
+      if (free > word + r.size * 0.5 || last.w < width * (pad ? 0.45 : 0.55)) break;
+      content += runsOf(n, { ...n.cells[0], text: ' ' }, 'keep') + runsOf(n, n.cells[0]);
+      last = n; i++; wrapped = true;
+    }
+    out.push({ first: r, last, content, wrapped });
+  }
+  return out;
+}
+
+function tableXml(t, digits, body) {
+  const C = t.xs.length - 1, R = t.ys.length - 1;
+  const rtl = t.cells.some(c => (c.lines || []).some(l => AR.test(l.cells.map(x => x.text).join(''))));
+  const widths = Array.from({ length: C }, (_, i) => tw(t.xs[i + 1] - t.xs[i])); if (rtl) widths.reverse();
+  const cells = t.cells.map(c => ({ ...c, col: rtl ? C - c.c - c.cs : c.c }));
   const border = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(s => `<w:${s} w:val="single" w:sz="4" w:color="808080"/>`).join('');
-  return `<w:tbl><w:tblPr>${rtl ? '<w:bidiVisual/>' : ''}<w:tblW w:w="0" w:type="auto"/><w:tblBorders>${border}</w:tblBorders></w:tblPr><w:tblGrid>${widths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${t.rows.map(r => `<w:tr>${cols.map((col, i) => {
-    const cell = r.cells.filter(c => c.x < col.r && c.x + c.w > col.x);
-    const text = cell.map(c => c.text).join(' '), dir = AR.test(text) || (!LATIN.test(text) && rtl);
-    return `<w:tc><w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/></w:tcPr>${paraXml(text ? runs(text, { size: r.size, color: cell[0].color, bold: cell[0].bold, rtl: dir }, digits) : '', { rtl: dir, align: 'start' })}</w:tc>`;
-  }).join('')}</w:tr>`).join('')}</w:tbl>`;
+  let trs = '';
+  for (let r = 0; r < R; r++) {
+    const row = cells.filter(c => c.r <= r && r < c.r + c.rs).sort((a, b) => a.col - b.col);
+    trs += `<w:tr><w:trPr><w:trHeight w:val="${tw(t.ys[r + 1] - t.ys[r])}"/></w:trPr>` + row.map(c => {
+      const w = widths.slice(c.col, c.col + c.cs).reduce((a, b) => a + b, 0), first = c.r === r;
+      const merge = c.rs > 1 ? `<w:vMerge${first ? ' w:val="restart"' : ''}/>` : '';
+      const content = first ? paragraphs(c.lines || [], c.x + 2, c.x + c.w - 2, digits, 8).map(p => {
+        const l = p.first, mid = l.x + l.w / 2, centred = !p.wrapped && Math.abs(mid - (c.x + c.w / 2)) < c.w * 0.1 && l.w < c.w * 0.8;
+        return paraXml(p.content, { rtl: l.rtl, align: centred ? 'center' : 'start' });
+      }).join('') : '';
+      return `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/>${c.cs > 1 ? `<w:gridSpan w:val="${c.cs}"/>` : ''}${merge}<w:vAlign w:val="center"/></w:tcPr>${content || paraXml('', { rtl })}</w:tc>`;
+    }).join('') + '</w:tr>';
+  }
+  return `<w:tbl><w:tblPr>${rtl ? '<w:bidiVisual/>' : ''}<w:tblW w:w="${widths.reduce((a, b) => a + b, 0)}" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>${border}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${widths.map(w => `<w:gridCol w:w="${w}"/>`).join('')}</w:tblGrid>${trs}</w:tbl>`;
+}
+
+// جدول بلا خطوط (من تحاذي الأعمدة) يُحوَّل إلى البنية نفسها
+function gridFrom(t) {
+  const xs = t.cols.map((c, i) => i ? (t.cols[i - 1].r + c.x) / 2 : c.x - 4).concat(t.cols.at(-1).r + 4);
+  const ys = t.rows.map(r => r.y - 2).concat(t.rows.at(-1).y + t.rows.at(-1).h + 2);
+  const cells = t.rows.flatMap((r, ri) => t.cols.map((col, ci) => {
+    const found = r.cells.filter(c => c.x < col.r && c.x + c.w > col.x);
+    return { r: ri, c: ci, rs: 1, cs: 1, x: xs[ci], w: xs[ci + 1] - xs[ci], lines: found.map(c => ({ ...r, x: c.x, w: c.w, cells: [c] })) };
+  }));
+  return { x: xs[0], y: ys[0], w: xs.at(-1) - xs[0], h: ys.at(-1) - ys[0], xs, ys, cells };
 }
 
 function bodyOf(pg, opt, media) {
-  const out = [], images = [...pg.images].sort((a, b) => a.y - b.y);
+  const out = [], size = median(pg.rows.map(r => r.size));
+  // الأسطر المتتالية بين الجداول والصور، مع اكتشاف الجداول التي بلا خطوط
+  const blocks = [...pg.tables.map(t => ({ y: t.y, table: t })), ...pg.images.map(im => ({ y: im.y, image: im }))];
+  for (let i = 0; i < pg.rows.length; i++) {
+    const t = pg.ocr ? null : tableAt(pg.rows, i);
+    if (t) { const g = gridFrom(t); blocks.push({ y: g.y, table: g }); i += t.rows.length - 1; }
+    else blocks.push({ y: pg.rows[i].y, row: pg.rows[i] });
+  }
+  blocks.sort((a, b) => a.y - b.y);
   let bottom = null;
   const gap = y => bottom === null ? Math.max(0, y - pg.top) : Math.max(0, Math.min(40, y - bottom));
   const image = im => {
@@ -421,33 +575,25 @@ function bodyOf(pg, opt, media) {
     out.push(paraXml(`<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="img${id}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${id}" name="img${id}.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="img${id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`, { rtl: true, align, before: gap(im.y) }));
     bottom = Math.max(bottom ?? 0, im.y + im.h);
   };
-  const rows = pg.rows;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    while (images.length && images[0].y <= r.y) image(images.shift());
-    const t = tableAt(rows, i);
-    if (t) {
-      if (gap(r.y) > 4) out.push(paraXml('', { rtl: true, before: gap(r.y) - 4 }));
-      out.push(tableXml(t, opt.digits), '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>');
-      const last = t.rows.at(-1); bottom = last.y + last.h; i += t.rows.length - 1; continue;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.image) { image(b.image); continue; }
+    if (b.table) {
+      if (gap(b.y) > 4) out.push(paraXml('', { rtl: true, before: gap(b.y) - 4 }));
+      out.push(tableXml(b.table, opt.digits, size), '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr></w:p>');
+      bottom = b.table.y + b.table.h; continue;
     }
-    const align = alignOf(r, pg), before = gap(r.y);
-    const styled = c => ({ size: r.size, color: c.color, bold: c.bold, rtl: r.rtl });
-    let content = r.cells.map((c, n) => (n ? '<w:r><w:tab/></w:r>' : '') + runs(c.text, styled(c), opt.digits)).join('');
-    // ضم أسطر الفقرة الملتفّة
-    let last = r, wrapped = false;
-    const full = l => (l.rtl ? l.x - pg.left : pg.right - (l.x + l.w)) < (pg.right - pg.left) * 0.07;
-    while (r.cells.length === 1 && align !== 'center' && !r.added && full(last) && last.w > (pg.right - pg.left) * 0.7) {
-      const n = rows[i + 1];
-      if (!n || n.added || n.cells.length !== 1 || n.rtl !== r.rtl || Math.abs(n.size - r.size) > 1 || n.y - (last.y + last.h) > r.size * 0.9 || n.cells[0].bold !== r.cells[0].bold || /^\s*([•\-–*▪]|[0-9٠-٩]+\s*[.)\-]|\(?[أ-ي]\))/.test(n.cells[0].text)) break;
-      content += runs(' ', styled(n.cells[0]), 'keep') + runs(n.cells[0].text, styled(n.cells[0]), opt.digits);
-      last = n; i++; wrapped = true;
+    const rows = [b.row];
+    while (blocks[i + 1]?.row) rows.push(blocks[++i].row);
+    const l = Math.min(...pg.rows.map(r => r.x)), rt = Math.max(...pg.rows.map(r => r.x + r.w));
+    for (const p of paragraphs(rows, l, rt, opt.digits)) {
+      const r = p.first, align = p.wrapped ? 'both' : alignOf(r, pg);
+      const level = r.size > size * 1.45 ? 1 : r.size > size * 1.18 ? 2 : 0;
+      const indent = align === 'start' ? (r.rtl ? pg.right - (r.x + r.w) : r.x - pg.left) : 0;
+      out.push(paraXml(p.content, { rtl: r.rtl, align, before: gap(r.y), indent, level }));
+      bottom = p.last.y + p.last.h;
     }
-    const indent = align === 'start' ? (r.rtl ? pg.right - (r.x + r.w) : r.x - pg.left) : 0;
-    out.push(paraXml(content, { rtl: r.rtl, align: wrapped ? 'both' : align, before, indent }));
-    bottom = last.y + last.h;
   }
-  images.forEach(image);
   return out.join('');
 }
 
@@ -461,11 +607,12 @@ function sectPr(pg) {
 /* opt: { mode: 'auto'|'ocr', lang: 'ara+eng'|'ara'|'eng', digits: 'keep'|'hindi'|'latin' } */
 export async function buildEditableDocx(pages, opt, progress = () => {}) {
   opt = { mode: 'auto', lang: 'ara+eng', digits: 'keep', ...opt };
-  const zip = new window.JSZip(), media = [], body = [], report = { ocr: 0, empty: 0, low: [] };
+  const zip = new window.JSZip(), media = [], body = [], report = { ocr: 0, empty: 0, low: [], tables: 0, lost: 0 };
   for (let i = 0; i < pages.length; i++) {
-    const label = `صفحة ${ar(i + 1)} من ${ar(pages.length)}`; progress(label);
-    const pg = await analyze(pages[i], opt, label);
-    pg.top = Math.min(...pg.rows.map(r => r.y), ...pg.images.map(r => r.y), pg.box.y + pg.box.h * 0.1);
+    const label = `صفحة ${ar(i + 1)} من ${ar(pages.length)}`; progress(label, i / pages.length);
+    const pg = await analyze(pages[i], opt, label, (text, v) => progress(text, (i + v) / pages.length));
+    report.tables += pg.tables.length; report.lost += pg.lost;
+    pg.top = Math.min(...pg.rows.map(r => r.y), ...pg.tables.map(r => r.y), ...pg.images.map(r => r.y), pg.box.y + pg.box.h * 0.1);
     pg.left = Math.min(pg.left, pg.box.x + 72); pg.right = Math.max(pg.right, pg.box.x + pg.box.w - 72);
     // هوامش متماثلة حتى يبقى التوسيط في موضعه
     const margin = Math.max(18, Math.min(pg.left - pg.box.x, pg.box.x + pg.box.w - pg.right));
@@ -483,7 +630,7 @@ export async function buildEditableDocx(pages, opt, progress = () => {}) {
   zip.file('[Content_Types].xml', `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`);
   zip.file('_rels/.rels', `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
   zip.file('word/_rels/document.xml.rels', `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${media.map((_, i) => `<Relationship Id="img${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img${i + 1}.png"/>`).join('')}</Relationships>`);
-  zip.file('word/styles.xml', `${XML}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>`);
+  zip.file('word/styles.xml', `${XML}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US" w:bidi="ar-SA"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${[1, 2].map(n => `<w:style w:type="paragraph" w:styleId="Heading${n}"><w:name w:val="heading ${n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:outlineLvl w:val="${n - 1}"/></w:pPr></w:style>`).join('')}</w:styles>`);
   zip.file('word/document.xml', `${XML}<w:document ${NS}><w:body>${body.join('')}</w:body></w:document>`);
   const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
   return { blob, report };
