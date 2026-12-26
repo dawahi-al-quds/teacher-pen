@@ -4,6 +4,7 @@ import { drawObject, fit, SHAPES, loadFonts } from './draw.js';
 import { pdfjs, PDFLib, buildPdf, renderFull, renderBase, rotatePage, blankPage, cropOf, canvasBytes, safeScale, addAsset, imageToAsset, openDoc } from './pdfio.js';
 import * as A from './app.js';
 import { GLOSSARY } from './glossary.js';
+import { buildEditableDocx, pageItems, buildRows, releaseOcr } from './word.js';
 
 const need = () => page() || (toast('افتح ملفًا أو أنشئ صفحة أولًا'), null);
 const clone = o => JSON.parse(JSON.stringify(o));
@@ -327,57 +328,18 @@ export async function toImages() {
   busy();
 }
 
-async function pageItems(p) {
-  if (!p.doc) return [];
-  const pg = await S.docs.get(p.doc).pdf.getPage(p.idx + 1), vp = pg.getViewport({ scale: 1, rotation: (pg.rotate + p.rot) % 360 });
-  const tc = await pg.getTextContent();
-  return tc.items.filter(it => it.str).map(it => {
-    const m = pdfjs.Util.transform(vp.transform, it.transform), h = Math.hypot(m[2], m[3]) || 10;
-    const dx = m[0] / (Math.hypot(m[0], m[1]) || 1), dy = m[1] / (Math.hypot(m[0], m[1]) || 1);
-    const xs = [m[4], m[4] + dx * it.width, m[4] + dy * h, m[4] + dx * it.width + dy * h], ys = [m[5], m[5] + dy * it.width, m[5] - dx * h, m[5] + dy * it.width - dx * h];
-    return { str: it.str.normalize('NFKC'), x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys), base: m[5] };
-  });
-}
-// بعض الملفات تخزّن العربية حرفًا حرفًا، فنعيد تركيب الأسطر بترتيبها المنطقي
-async function pageLines(p) {
-  const rows = [];
-  for (const it of (await pageItems(p)).filter(i => i.w > 0).sort((a, b) => a.base - b.base)) {
-    const l = rows.find(l => Math.abs(l.base - it.base) < it.h * 0.5);
-    l ? l.items.push(it) : rows.push({ base: it.base, items: [it] });
-  }
-  return rows.map(({ items }) => {
-    const rtl = items.some(i => /[\u0621-\u064A]/.test(i.str));
-    items.sort((a, b) => rtl ? b.x - a.x : a.x - b.x);
-    if (rtl) { // الأرقام والكلمات اللاتينية داخل السطر العربي تُقرأ من اليسار
-      const ltr = i => /[A-Za-z0-9٠-٩]/.test(i.str) && !/[\u0621-\u064A]/.test(i.str);
-      for (let i = 0; i < items.length; i++) { let j = i; while (j < items.length && ltr(items[j])) j++; if (j - i > 1) items.splice(i, j - i, ...items.slice(i, j).reverse()); if (j > i) i = j - 1; }
-    }
-    let text = ''; const map = [];
-    items.forEach((it, k) => {
-      const prev = items[k - 1];
-      if (prev && Math.max(it.x - (prev.x + prev.w), prev.x - (it.x + it.w)) > it.h * 0.25 && !text.endsWith(' ')) { text += ' '; map.push(it); }
-      for (const ch of it.str) { if (ch === ' ' && text.endsWith(' ')) continue; text += ch; for (let n = 0; n < ch.length; n++) map.push(it); }
-    });
-    return { rtl, text, map };
-  }).filter(l => l.text.trim());
-}
+const pageLines = async p => buildRows(await pageItems(p)).flatMap(r => r.cells.map(c => ({ ...c, rtl: r.rtl })));
 const unite = items => { const x = Math.min(...items.map(i => i.x)), y = Math.min(...items.map(i => i.y)); return { x, y, w: Math.max(...items.map(i => i.x + i.w)) - x, h: Math.max(...items.map(i => i.y + i.h)) - y }; };
 
-async function docx(mode) {
+async function imageDocx() {
   const zip = new window.JSZip(), body = [], rels = [];
-  const para = (t, rtl) => `<w:p><w:pPr>${rtl ? '<w:bidi/>' : ''}</w:pPr><w:r><w:rPr>${rtl ? '<w:rtl/>' : ''}<w:rFonts w:cs="Arial"/><w:sz w:val="24"/><w:szCs w:val="28"/></w:rPr><w:t xml:space="preserve">${esc(t.replace(/[\u0000-\u0008\u000B-\u001F]/g, ''))}</w:t></w:r></w:p>`;
   for (let i = 0; i < S.pages.length; i++) {
     const p = S.pages[i]; await busy(`صفحة ${ar(i + 1)} من ${ar(S.pages.length)}`);
     if (i) body.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
-    if (mode === 'img') {
-      const cv = await renderFull(p, 170 / 72, { covers: false }), k = cropOf(p), f = Math.min(1, 560 / k.w, 790 / k.h), cx = Math.round(k.w * f * 12700), cy = Math.round(k.h * f * 12700);
-      zip.file(`word/media/p${i}.jpg`, await canvasBytes(cv, 'image/jpeg', 0.9));
-      rels.push(`<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/p${i}.jpg"/>`);
-      body.push(`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${i + 1}" name="p${i}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${i + 1}" name="p${i}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId${i + 1}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`);
-    } else {
-      (await pageLines(p)).forEach(l => body.push(para(l.text, l.rtl)));
-      p.objects.filter(o => o.type === 'text' || o.type === 'eq').sort((a, b) => a.y - b.y).forEach(o => body.push(para(o.digits ? ar(o.text) : o.text, true)));
-    }
+    const cv = await renderFull(p, 170 / 72, { covers: false }), k = cropOf(p), f = Math.min(1, 560 / k.w, 790 / k.h), cx = Math.round(k.w * f * 12700), cy = Math.round(k.h * f * 12700);
+    zip.file(`word/media/p${i}.jpg`, await canvasBytes(cv, 'image/jpeg', 0.9));
+    rels.push(`<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/p${i}.jpg"/>`);
+    body.push(`<w:p><w:r><w:drawing><wp:inline><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${i + 1}" name="p${i}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${i + 1}" name="p${i}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rId${i + 1}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`);
   }
   zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
   zip.file('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
@@ -387,11 +349,29 @@ async function docx(mode) {
 }
 export async function toWord() {
   if (!need()) return;
-  const r = await dialog({ title: 'تحويل إلى Word', ok: 'تحويل', fields: [{ id: 'm', label: 'الطريقة', type: 'select', value: 'img', options: [['img', 'صور الصفحات (مطابق للشكل)'], ['text', 'نص قابل للتعديل (تقريبي)']] }] });
+  const r = await dialog({ title: 'تحويل إلى Word', ok: 'تحويل',
+    html: '<p class="note">النص القابل للتحرير يستخرج نص الملف، ويتعرّف ضوئيًا على الصفحات المصوّرة. راجع الناتج دائمًا، خاصةً الأرقام والمعادلات.</p>',
+    fields: [
+      { id: 'm', label: 'الطريقة', type: 'select', value: 'auto', options: [['auto', 'نص قابل للتحرير (تلقائي)'], ['ocr', 'نص قابل للتحرير بالتعرّف الضوئي لكل الصفحات'], ['img', 'صور الصفحات (مطابق للشكل)']] },
+      { id: 'l', label: 'لغة التعرّف الضوئي', type: 'select', value: 'ara+eng', options: [['ara+eng', 'العربية والإنجليزية'], ['ara', 'العربية فقط'], ['eng', 'الإنجليزية فقط']] },
+      { id: 'd', label: 'الأرقام', type: 'select', value: 'keep', options: [['keep', 'كما هي في الملف'], ['hindi', 'هندية ٠١٢٣'], ['latin', 'غربية 0123']] },
+    ] });
   if (!r) return;
   await busy('جارٍ التحويل…');
-  try { download(await docx(r.m), `${safeName()}.docx`); } catch (e) { console.error(e); toast('تعذّر التحويل'); }
-  busy();
+  try {
+    if (r.m === 'img') download(await imageDocx(), `${safeName()} - صور.docx`);
+    else {
+      const { blob, report } = await buildEditableDocx(S.pages, { mode: r.m, lang: r.l, digits: r.d }, label => ($('#busy span').textContent = label));
+      download(blob, `${safeName()}.docx`);
+      const note = [];
+      if (report.ocr) note.push(`صفحات بالتعرّف الضوئي: ${ar(report.ocr)}`);
+      if (report.broken) note.push('نص الملف مخزّن خطأً فاستُعمل التعرّف الضوئي');
+      if (report.low.length) note.push(`دقة ضعيفة في الصفحات: ${ar(report.low.join('، '))}`);
+      if (report.empty) note.push(`صفحات دون نص: ${ar(report.empty)}`);
+      toast(note.length ? note.join(' · ') : 'تمّ التحويل', 6000);
+    }
+  } catch (e) { console.error(e); toast('تعذّر التحويل. إن كان أول استعمال للتعرّف الضوئي فتأكّد من اتصالك بالإنترنت.', 6000); }
+  finally { await releaseOcr(); busy(); }
 }
 export async function print() {
   if (!need()) return;
