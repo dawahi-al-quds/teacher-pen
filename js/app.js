@@ -412,5 +412,10 @@ export function init() {
   onChange(() => { renderView(); syncUi(); F.thumbs(); F.autosave(); });
   F.init(); P.init(); setTool('select'); renderView(); syncUi();
   F.restoreSession();
+  // فتح ملف PDF بالنقر المزدوج عليه في التطبيق المثبّت
+  window.launchQueue?.setConsumer(async p => {
+    if (!p.files?.length) return;
+    openFiles(await Promise.all(p.files.map(h => h.getFile())));
+  });
 }
 init();
