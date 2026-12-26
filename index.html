@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Teacher Pen — أ. عبد عمار</title>
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header>
+  <div class="brand"><b>Teacher Pen</b><small>إعداد وتطوير: أ. عبد عمار</small></div>
+  <div class="actions">
+    <button id="open">📂 <span>فتح</span></button>
+    <button id="save" class="primary">💾 <span>حفظ</span></button>
+    <button id="printB" class="wideonly">🖨 <span>طباعة</span></button>
+    <button id="fileB">🗂 <span>الملف</span></button>
+    <button id="searchB">🔍 <span>بحث</span></button>
+    <button id="presentB" class="accent">📽 <span>الشرح</span></button>
+  </div>
+</header>
+<div id="nav">
+  <button id="pagesB" title="الصفحات" aria-label="الصفحات">▤</button>
+  <button id="prev" aria-label="الصفحة السابقة">▶</button><output id="pageInfo">—</output><button id="next" aria-label="الصفحة التالية">◀</button>
+  <i></i>
+  <button id="zoomOut" aria-label="تصغير">−</button><button id="zoomInfo" title="ملاءمة">١٠٠٪</button><button id="zoomIn" aria-label="تكبير">+</button>
+  <i></i>
+  <button id="undo" aria-label="تراجع" title="تراجع">↶</button><button id="redo" aria-label="إعادة" title="إعادة">↷</button>
+</div>
+<div id="props">
+  <span class="group">
+    <button class="swatch" data-c="#111827" style="--c:#111827" aria-label="أسود"></button>
+    <button class="swatch" data-c="#1d4ed8" style="--c:#1d4ed8" aria-label="أزرق"></button>
+    <button class="swatch" data-c="#dc2626" style="--c:#dc2626" aria-label="أحمر"></button>
+    <button class="swatch" data-c="#15803d" style="--c:#15803d" aria-label="أخضر"></button>
+    <button class="swatch" data-c="#ffffff" style="--c:#ffffff" aria-label="أبيض"></button>
+    <input type="color" id="color" aria-label="لون آخر">
+  </span>
+  <span class="group p-line">السُّمك <button id="wMinus">−</button><output id="widthOut"></output><button id="wPlus">+</button></span>
+  <span class="group p-fill"><button id="fillB">تعبئة</button></span>
+  <span class="group p-text">
+    <select id="font" aria-label="الخط"><option>Cairo</option><option>Tajawal</option><option>Amiri</option><option>Noto Naskh Arabic</option></select>
+    <button id="sMinus">−</button><output id="sizeOut"></output><button id="sPlus">+</button>
+    <select id="align" aria-label="المحاذاة"><option value="right">يمين</option><option value="center">وسط</option><option value="left">يسار</option></select>
+    <button id="boldB"><b>عريض</b></button><button id="digitsB">١٢٣</button>
+  </span>
+  <label class="group p-erase chk"><input type="checkbox" id="allPages"> كل الصفحات</label>
+</div>
+<main>
+  <nav id="tools" aria-label="الأدوات">
+    <button data-tool="select">👆<span>تحديد</span></button>
+    <button data-tool="text">✍️<span>نص</span></button>
+    <button data-tool="erase">🧽<span>مسح</span></button>
+    <button data-tool="brush">🖌<span>ممحاة</span></button>
+    <button data-tool="pen">🖊<span>قلم</span></button>
+    <button data-tool="highlighter">🖍<span>تظليل</span></button>
+    <button id="shapesB" data-tool="shape">⬠<span>أشكال</span></button>
+    <button id="mathB">📐<span>هندسة</span></button>
+    <button id="eqB">∑<span>معادلة</span></button>
+    <button id="imgB">🖼<span>صورة</span></button>
+    <button id="signB">✒️<span>توقيع</span></button>
+    <button id="wmB">💧<span>إزالة علامة</span></button>
+    <button id="insertB">➕<span>إدراج</span></button>
+  </nav>
+  <aside><div id="thumbs"></div></aside>
+  <section id="work">
+    <div id="stage">
+      <div id="sheet" hidden><div id="full"><canvas id="base"></canvas><canvas id="ink"></canvas><canvas id="live"></canvas></div></div>
+    </div>
+    <div id="empty">
+      <h1>ابدأ من هنا</h1>
+      <p>تبقى ملفاتك على جهازك ولا تُرفع إلى أي خادم.</p>
+      <button id="emptyOpen" class="primary">📂 فتح PDF أو صورة ورقة</button>
+      <button id="emptyBlank">📄 صفحة بيضاء</button>
+      <button id="emptyBoard">🟩 سبورة للشرح</button>
+      <button id="emptyRestore" hidden></button>
+    </div>
+    <div id="selBar" hidden>
+      <button id="bEdit">تعديل</button><button id="bSplit">كشف تدريجي</button><button id="bCopy">نسخ</button><button id="bPaste">لصق</button><button id="bDup">تكرار</button><button id="bFront">للأمام</button><button id="bBack">للخلف</button><button id="bDel" class="danger">حذف</button>
+    </div>
+    <div id="hint" hidden></div>
+    <div id="timer" hidden><button id="tMode">تصاعدي</button><output id="time">٠٠:٠٠</output><button id="tStart">▶</button><button id="tReset">↺</button><button id="tClose">✕</button></div>
+  </section>
+</main>
+<div id="presentBar" hidden>
+  <button data-tool="select">👆<span>مؤشر</span></button>
+  <button data-tool="pen">🖊<span>قلم</span></button>
+  <button data-tool="highlighter">🖍<span>تظليل</span></button>
+  <button data-tool="rubber">🧽<span>ممحاة</span></button>
+  <button data-tool="laser">🔴<span>ليزر</span></button>
+  <button data-tool="lens">🔍<span>عدسة</span></button>
+  <button data-tool="cover">🙈<span>تغطية</span></button>
+  <button data-act="reveal">👁<span>كشف التالي</span></button>
+  <button data-act="hide">🔒<span>إخفاء الحل</span></button>
+  <button data-act="board">🟩<span>سبورة</span></button>
+  <button data-act="shapes">⬠<span>أشكال</span></button>
+  <button data-act="eq">∑<span>معادلة</span></button>
+  <button data-act="ruler">📏<span>مسطرة</span></button>
+  <button data-act="protractor">📐<span>منقلة</span></button>
+  <button data-act="compass">🧭<span>فرجار</span></button>
+  <button data-act="timer">⏱<span>مؤقّت</span></button>
+  <button id="recB" data-act="record">🎙<span>تسجيل</span></button>
+  <button data-act="clear">🧹<span>مسح الرسم</span></button>
+  <button data-act="save">💾<span>حفظ PDF</span></button>
+  <button data-act="images">🖼<span>حفظ صور</span></button>
+  <button data-act="zin">➕<span>تكبير</span></button>
+  <button data-act="zfit">⛶<span>ملاءمة</span></button>
+  <button data-act="prev">▶<span>السابقة</span></button>
+  <button data-act="next">◀<span>التالية</span></button>
+  <button data-act="exit" class="danger">✖<span>خروج</span></button>
+</div>
+<input type="file" id="filePick" hidden>
+<div id="toast" role="status" hidden></div>
+<div id="busy" hidden><span></span></div>
+<div id="print"></div>
+<script src="vendor/jszip.min.js"></script>
+<script src="vendor/qrcode.js"></script>
+<script type="module" src="js/app.js"></script>
+<script>if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js'));</script>
+</body>
+</html>
